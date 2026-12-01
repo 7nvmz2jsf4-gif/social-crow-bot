@@ -3,7 +3,7 @@
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
   "kv_namespaces": [
-    { "binding": "KV", "id": "REMPLACE_PAR_LID_DU_KV" }
+    { "binding": "KV", "id": "8d3c3d5af094442ea68f80adb3533027" }
   ],
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
