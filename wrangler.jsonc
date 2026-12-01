@@ -1,0 +1,15 @@
+{
+  "name": "social-bot",
+  "main": "worker.js",
+  "compatibility_date": "2025-01-01",
+  "kv_namespaces": [
+    { "binding": "KV", "id": "REMPLACE_PAR_LID_DU_KV" }
+  ],
+  "triggers": { "crons": ["* * * * *"] },
+  "vars": {
+    "OWNER_ID": "REMPLACE_PAR_TON_ID_TELEGRAM",
+    "GITHUB_REPO": "7nvmz2jsf4-gif/Social-Store",
+    "SHOP_URL": "https://7nvmz2jsf4-gif.github.io/Social-Store/",
+    "CHANNEL_ID": ""
+  }
+}
