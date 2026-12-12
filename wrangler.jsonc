@@ -3,11 +3,11 @@
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
   "kv_namespaces": [
-    { "binding": "KV", "id": "8d3c3d5af094442ea68f80adb3533027" }
+    { "binding": "KV", "id": "d55651612cd04b7094d21691a9c1f10e" }
   ],
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
-    "OWNER_ID": "REMPLACE_PAR_TON_ID_TELEGRAM",
+    "OWNER_ID": "8653596670",
     "GITHUB_REPO": "7nvmz2jsf4-gif/Social-Store",
     "SHOP_URL": "https://7nvmz2jsf4-gif.github.io/Social-Store/",
     "CHANNEL_ID": ""
