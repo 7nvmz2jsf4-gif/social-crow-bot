@@ -15,8 +15,10 @@ const GH = "https://api.github.com";
 
 export default {
   async fetch(req, env) {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.pathname === "/setup") return installer(env, url);
     if (req.method !== "POST") return new Response("ok");
-    if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
+    if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== String(env.WEBHOOK_SECRET || "").trim()) {
       return new Response("interdit", { status: 401 });
     }
     let u;
@@ -44,10 +46,44 @@ export default {
   },
 };
 
+/* ---------- Installation du webhook (sans taper le token dans un lien) ---------- */
+
+async function installer(env, url) {
+  const secret = String(env.WEBHOOK_SECRET || "").trim();
+  if (!secret || url.searchParams.get("cle") !== secret) {
+    return new Response("clé invalide", { status: 401 });
+  }
+  const rapport = {};
+  try {
+    rapport.getMe = await tg(env, "getMe", {});
+    rapport.setWebhook = await tg(env, "setWebhook", {
+      url: url.origin + "/",
+      secret_token: secret,
+      allowed_updates: ["message", "callback_query", "my_chat_member"],
+    });
+    rapport.configuration = {
+      BOT_TOKEN: !!jeton(env),
+      GITHUB_TOKEN: !!env.GITHUB_TOKEN,
+      OWNER_ID: !!env.OWNER_ID,
+      KV: !!env.KV,
+      CHANNEL_ID: !!env.CHANNEL_ID,
+    };
+  } catch (e) {
+    rapport.erreur = String(e && e.message ? e.message : e);
+  }
+  return new Response(JSON.stringify(rapport, null, 2), {
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
 /* ---------- Outils ---------- */
 
+function jeton(env) {
+  return String(env.BOT_TOKEN || "").trim();
+}
+
 async function tg(env, method, body) {
-  const r = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/" + method, {
+  const r = await fetch("https://api.telegram.org/bot" + jeton(env) + "/" + method, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -151,7 +187,7 @@ async function envoyerPhoto(env, idProduit, fileId) {
   const info = await tg(env, "getFile", { file_id: fileId });
   if (!info.ok) throw new Error("Impossible de récupérer la photo");
   const chemin = info.result.file_path;
-  const res = await fetch("https://api.telegram.org/file/bot" + env.BOT_TOKEN + "/" + chemin);
+  const res = await fetch("https://api.telegram.org/file/bot" + jeton(env) + "/" + chemin);
   if (!res.ok) throw new Error("Téléchargement de la photo impossible");
   const buf = await res.arrayBuffer();
   const ext = (chemin.split(".").pop() || "jpg").toLowerCase();
