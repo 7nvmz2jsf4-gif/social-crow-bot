@@ -302,7 +302,7 @@ async function montrerProduit(env, chat, id) {
       ],
       [
         { text: "Prix / options", callback_data: "edit:" + id + ":opts" },
-        { text: "Photo", callback_data: "edit:" + id + ":img" },
+        { text: "Photos / vidéos", callback_data: "media:" + id },
       ],
       [{ text: "Supprimer", callback_data: "del:" + id }],
       [{ text: "Retour", callback_data: "list" }],
@@ -316,6 +316,67 @@ const INVITES = {
   opts: "Envoie les prix, un par ligne, au format « prix | poids ». Exemple :\n20 € | 100g\n50 € | 300g",
   img: "Envoie la nouvelle photo.",
 };
+
+/* ---------- Photos et vidéos d'un produit ---------- */
+
+const REGLE_VIDEO = /^[A-Za-z0-9._\/-]+\.(mp4|mov|m4v|webm)$/i;
+
+// Liste des médias (si le produit n'a pas encore de liste, on part de sa photo)
+function listeMedias(p) {
+  if (Array.isArray(p.medias)) return p.medias;
+  return p.image && p.image !== IMAGE_PAR_DEFAUT ? [{ type: "image", src: p.image }] : [];
+}
+
+function initMedias(p) {
+  p.medias = listeMedias(p).slice();
+}
+
+// La photo de couverture (grille + aperçu vidéo) = première photo de la liste
+function majCouverture(p) {
+  const m = p.medias.find((x) => x.type !== "video");
+  p.image = m ? m.src : IMAGE_PAR_DEFAUT;
+}
+
+async function fichierExiste(env, chemin) {
+  const seg = chemin.split("/").map(encodeURIComponent).join("/");
+  const r = await fetch(GH + "/repos/" + env.GITHUB_REPO + "/contents/" + seg + "?ref=" + BRANCH, {
+    headers: enTetesGh(env),
+  });
+  return r.ok;
+}
+
+async function montrerMedias(env, chat, id) {
+  const { liste } = await chargerProduits(env);
+  const p = liste.find((x) => Number(x.id) === id);
+  if (!p) return dire(env, chat, "Produit introuvable.", CLAVIER_MENU);
+  const m = listeMedias(p);
+  const lignes = m.length
+    ? m.map((x, i) => i + 1 + ". " + (x.type === "video" ? "vidéo" : "photo") + " — " + x.src).join("\n")
+    : "Aucune pour l'instant.";
+  const rangees = [
+    [
+      { text: "Ajouter une photo", callback_data: "madd:" + id + ":img" },
+      { text: "Ajouter une vidéo", callback_data: "madd:" + id + ":vid" },
+    ],
+  ];
+  m.forEach((x, i) => {
+    const r = [{ text: "Supprimer " + (i + 1), callback_data: "mdel:" + id + ":" + i }];
+    if (i > 0) r.push({ text: "Mettre " + (i + 1) + " en premier", callback_data: "mtop:" + id + ":" + i });
+    rangees.push(r);
+  });
+  rangees.push([{ text: "Retour", callback_data: "prod:" + id }]);
+  return dire(
+    env,
+    chat,
+    "Photos et vidéos de « " + p.nom + " », dans l'ordre d'affichage :\n\n" + lignes +
+      "\n\nLa première s'affiche en premier. Une vidéo se lance toute seule, sans son.",
+    { inline_keyboard: rangees }
+  );
+}
+
+function clavierTermine(id) {
+  return { inline_keyboard: [[{ text: "Terminé", callback_data: "media:" + id }]] };
+}
 
 /* ---------- Propriétaire : boutons ---------- */
 
@@ -336,7 +397,44 @@ async function bouton(env, q) {
     await ecrireEtat(env, { step: "add_nom", data: {} });
     return dire(env, chat, "Nom du produit ?\n(/annuler pour arrêter)");
   }
+  if (a === "media") {
+    await ecrireEtat(env, null);
+    return montrerMedias(env, chat, Number(b));
+  }
+  if (a === "madd") {
+    const id = Number(b);
+    if (c === "img") {
+      await ecrireEtat(env, { step: "media_img", id });
+      return dire(env, chat, "Envoie la photo (tu peux en envoyer plusieurs à la suite).\n(/annuler pour arrêter)", clavierTermine(id));
+    }
+    if (c === "vid") {
+      await ecrireEtat(env, { step: "media_vid", id });
+      return dire(
+        env,
+        chat,
+        "1) Envoie ta vidéo sur la boutique (MP4, moins de 25 Mo) :\nhttps://github.com/" + env.GITHUB_REPO + "/upload/main\n\n" +
+          "2) Puis envoie-moi ici le nom exact du fichier, par exemple : demo.mp4\n(/annuler pour arrêter)",
+        clavierTermine(id)
+      );
+    }
+    return;
+  }
+  if (a === "mdel" || a === "mtop") {
+    const id = Number(b);
+    const i = Number(c);
+    await modifierProduits(env, (l) => {
+      const p = l.find((x) => Number(x.id) === id);
+      if (!p) throw new Error("Produit introuvable");
+      initMedias(p);
+      if (!(i >= 0 && i < p.medias.length)) return;
+      if (a === "mdel") p.medias.splice(i, 1);
+      else p.medias.unshift(p.medias.splice(i, 1)[0]);
+      majCouverture(p);
+    }, a === "mdel" ? "Suppression d'un média du produit " + id : "Ordre des médias du produit " + id);
+    return montrerMedias(env, chat, id);
+  }
   if (a === "edit") {
+    if (c === "img") return montrerMedias(env, chat, Number(b));
     if (!INVITES[c]) return;
     await ecrireEtat(env, { step: "edit", id: Number(b), field: c });
     return dire(env, chat, INVITES[c] + "\n(/annuler pour arrêter)");
@@ -448,6 +546,46 @@ async function messageProprio(env, m) {
     if (env.CHANNEL_ID) rangees.push([{ text: "Canal + contacts", callback_data: "dest:b" }]);
     rangees.push([{ text: "Annuler", callback_data: "menu" }]);
     return dire(env, chat, "Où envoyer cette annonce ?", { inline_keyboard: rangees });
+  }
+
+  if (st.step === "media_img") {
+    const fileId = trouverImage(m);
+    if (!fileId) return dire(env, chat, "Envoie une photo, ou touche Terminé.", clavierTermine(st.id));
+    const chemin = await envoyerPhoto(env, st.id, fileId);
+    let total = 0;
+    await modifierProduits(env, (l) => {
+      const p = l.find((x) => Number(x.id) === st.id);
+      if (!p) throw new Error("Produit introuvable");
+      initMedias(p);
+      p.medias.push({ type: "image", src: chemin });
+      majCouverture(p);
+      total = p.medias.length;
+    }, "Photo ajoutée au produit " + st.id);
+    return dire(env, chat, "Photo ajoutée (" + total + " au total). Envoie-en une autre ou touche Terminé.", clavierTermine(st.id));
+  }
+  if (st.step === "media_vid") {
+    const nom = texte.replace(/^\/+/, "");
+    if (!REGLE_VIDEO.test(nom) || nom.includes("..")) {
+      return dire(env, chat, "Envoie juste le nom du fichier, qui finit par .mp4 (ou .mov, .m4v, .webm). Exemple : demo.mp4", clavierTermine(st.id));
+    }
+    if (!(await fichierExiste(env, nom))) {
+      return dire(
+        env,
+        chat,
+        "Je ne trouve pas « " + nom + " » dans la boutique. Vérifie que l'envoi est bien validé (Commit changes) et le nom exact, majuscules comprises. Réessaie, ou touche Terminé.",
+        clavierTermine(st.id)
+      );
+    }
+    let total = 0;
+    await modifierProduits(env, (l) => {
+      const p = l.find((x) => Number(x.id) === st.id);
+      if (!p) throw new Error("Produit introuvable");
+      initMedias(p);
+      p.medias.push({ type: "video", src: nom });
+      majCouverture(p);
+      total = p.medias.length;
+    }, "Vidéo ajoutée au produit " + st.id);
+    return dire(env, chat, "Vidéo ajoutée (" + total + " au total). Elle se lancera toute seule sur la fiche produit.", clavierTermine(st.id));
   }
 
   if (st.step === "add_nom") {
