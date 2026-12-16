@@ -10,12 +10,13 @@
 const BRANCH = "main";
 const FICHIER = "products.json";
 const IMAGE_PAR_DEFAUT = "coming-soon.png.PNG";
-const LOT = 20; // envois par minute en dehors du premier lot (limite Cloudflare gratuit)
+const LOT = 15; // envois par minute en dehors du premier lot (limite Cloudflare gratuit : 50 appels par exécution)
 const GH = "https://api.github.com";
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname === "/inscrire") return inscrire(req, env);
     if (req.method === "GET" && url.pathname === "/setup") return installer(env, url);
     if (req.method !== "POST") return new Response("ok");
     if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== String(env.WEBHOOK_SECRET || "").trim()) {
@@ -32,9 +33,14 @@ export default {
     } catch (e) {
       console.log("ERREUR", e && e.stack ? e.stack : e);
       try {
+        const acteur =
+          (u.callback_query && u.callback_query.from && u.callback_query.from.id) ||
+          (u.message && u.message.from && u.message.from.id);
         await tg(env, "sendMessage", {
           chat_id: Number(env.OWNER_ID),
-          text: "Erreur : " + (e && e.message ? e.message : e),
+          text:
+            "Erreur : " + (e && e.message ? e.message : e) +
+            (acteur && !estProprio(env, acteur) ? " (de la part de " + acteur + ")" : ""),
         });
       } catch (e2) {}
     }
@@ -45,6 +51,66 @@ export default {
     ctx.waitUntil(traiterEnvoi(env));
   },
 };
+
+/* ---------- Inscription aux annonces depuis la boutique (Mini App) ---------- */
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "content-type",
+};
+
+function repJson(obj, status) {
+  return new Response(JSON.stringify(obj), {
+    status: status || 200,
+    headers: { ...CORS, "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+async function hmac(cle, donnees) {
+  const k = await crypto.subtle.importKey("raw", cle, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, donnees));
+}
+
+// Vérifie que les données viennent bien de Telegram (signature officielle des Mini Apps)
+async function verifierInitData(env, initData) {
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash) return null;
+  params.delete("hash");
+  const paires = [...params.entries()].sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+  const texte = paires.map((p) => p[0] + "=" + p[1]).join("\n");
+  const enc = new TextEncoder();
+  const cleSecrete = await hmac(enc.encode("WebAppData"), enc.encode(jeton(env)));
+  const calc = [...(await hmac(cleSecrete, enc.encode(texte)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  if (calc !== hash) return null;
+  const age = Date.now() / 1000 - Number(params.get("auth_date") || 0);
+  if (!(age < 86400)) return null;
+  try {
+    const user = JSON.parse(params.get("user") || "null");
+    return user && user.id ? user : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function inscrire(req, env) {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+  if (req.method !== "POST") return repJson({ ok: false }, 405);
+  try {
+    const corps = await req.json();
+    const user = await verifierInitData(env, String(corps.initData || ""));
+    if (!user) return repJson({ ok: false, erreur: "signature invalide" }, 401);
+    // Sans clic de la personne, on ne l'inscrit que si Telegram confirme qu'on peut lui écrire
+    if (!corps.explicite && !user.allows_write_to_pm) return repJson({ ok: true, inscrit: false });
+    // La personne a touché « Activer » : on lève un éventuel /stop
+    if (corps.explicite) await env.KV.delete("off:" + user.id);
+    if (!(await env.KV.get("off:" + user.id))) await env.KV.put("u:" + user.id, user.first_name || "");
+    return repJson({ ok: true, inscrit: true });
+  } catch (e) {
+    return repJson({ ok: false, erreur: "requête invalide" }, 400);
+  }
+}
 
 /* ---------- Installation du webhook (sans taper le token dans un lien) ---------- */
 
@@ -101,14 +167,28 @@ function estProprio(env, id) {
   return String(id) === String(env.OWNER_ID);
 }
 
-async function lireEtat(env) {
-  const s = await env.KV.get("etat");
+// Droits : le propriétaire a tout ; les membres de l'équipe ont les droits que le propriétaire leur donne
+async function droitsDe(env, id) {
+  if (estProprio(env, id)) return { proprio: true, p: ["produits", "annonces", "equipe"] };
+  const brut = await env.KV.get("m:" + id);
+  if (!brut) return null;
+  try {
+    const m = JSON.parse(brut);
+    return { proprio: false, p: Array.isArray(m.p) ? m.p : [] };
+  } catch (e) {
+    return null;
+  }
+}
+
+// Chaque personne a sa propre conversation en cours
+async function lireEtat(env, uid) {
+  const s = await env.KV.get("etat:" + uid);
   return s ? JSON.parse(s) : null;
 }
 
-async function ecrireEtat(env, etat) {
-  if (etat) await env.KV.put("etat", JSON.stringify(etat));
-  else await env.KV.delete("etat");
+async function ecrireEtat(env, uid, etat) {
+  if (etat) await env.KV.put("etat:" + uid, JSON.stringify(etat));
+  else await env.KV.delete("etat:" + uid);
 }
 
 function enBase64(buf) {
@@ -221,9 +301,19 @@ function fiche(p) {
 
 async function traiter(env, u) {
   if (u.my_chat_member) return statutChat(env, u.my_chat_member);
-  if (u.callback_query) return bouton(env, u.callback_query);
+  if (u.callback_query) {
+    const d = await droitsDe(env, u.callback_query.from.id);
+    if (!d) return tg(env, "answerCallbackQuery", { callback_query_id: u.callback_query.id });
+    return bouton(env, u.callback_query, d);
+  }
+  if (u.message && u.message.chat.type === "private" && u.message.write_access_allowed) {
+    const id = u.message.from.id;
+    if (!(await env.KV.get("off:" + id))) await env.KV.put("u:" + id, (u.message.from && u.message.from.first_name) || "");
+    return;
+  }
   if (u.message && u.message.chat.type === "private") {
-    return estProprio(env, u.message.from.id) ? messageProprio(env, u.message) : messageClient(env, u.message);
+    const d = await droitsDe(env, u.message.from.id);
+    return d ? messageProprio(env, u.message, d) : messageClient(env, u.message);
   }
 }
 
@@ -236,6 +326,30 @@ async function messageClient(env, m) {
     await env.KV.delete("u:" + id);
     await env.KV.put("off:" + id, "1");
     return dire(env, id, "C'est noté, tu ne recevras plus les annonces. Envoie /start pour les recevoir à nouveau.");
+  }
+  if (texte.startsWith("/start m_")) {
+    const code = texte.slice(9).trim();
+    const brut = code ? await env.KV.get("inv:" + code) : null;
+    if (!brut) {
+      return dire(env, id, "Ce lien d'invitation n'est plus valable (24 h maximum, une seule personne). Demande-en un nouveau.");
+    }
+    let inv = {};
+    try {
+      inv = JSON.parse(brut);
+    } catch (e) {}
+    const droits = (inv.p || []).filter((k) => DROITS[k]);
+    await env.KV.delete("inv:" + code);
+    const nom = (m.from && m.from.first_name) || "ID " + id;
+    await ecrireMembre(env, id, { n: nom, p: droits });
+    const aPrevenir = new Set([String(env.OWNER_ID)]);
+    if (inv.par) aPrevenir.add(String(inv.par));
+    for (const x of aPrevenir) {
+      await tg(env, "sendMessage", {
+        chat_id: Number(x),
+        text: nom + " a rejoint l'équipe avec les droits : " + droits.map((k) => NOMS_DROITS[k]).join(", ") + ". Tu peux les changer dans Équipe et droits.",
+      });
+    }
+    return dire(env, id, "Bienvenue dans l'équipe ! Voici ton menu :", clavierMenu(await droitsDe(env, id)));
   }
   if (texte.startsWith("/start")) {
     await env.KV.delete("off:" + id);
@@ -252,9 +366,44 @@ async function messageClient(env, m) {
 }
 
 async function statutChat(env, c) {
-  if (c.chat.type !== "private") return;
+  const t = c.chat.type;
   const s = c.new_chat_member.status;
-  if (s === "kicked" || s === "left") await env.KV.delete("u:" + c.chat.id);
+  if (t === "private") {
+    if (s === "kicked" || s === "left") await env.KV.delete("u:" + c.chat.id);
+    return;
+  }
+  if (t !== "channel" && t !== "group" && t !== "supergroup") return;
+
+  // Le bot vient d'être ajouté (ou retiré) d'un canal / groupe : on le retient tout seul
+  const cle = "c:" + c.chat.id;
+  const titre = c.chat.title || String(c.chat.id);
+  const present = s === "administrator" || (t !== "channel" && s === "member");
+  if (present) {
+    await env.KV.put(cle, "1", { metadata: { t: titre, ty: t } });
+    const peutPublier = t !== "channel" || c.new_chat_member.can_post_messages !== false;
+    await tg(env, "sendMessage", {
+      chat_id: Number(env.OWNER_ID),
+      text:
+        "Je suis maintenant dans « " + titre + " ». " +
+        (peutPublier
+          ? "Tu peux y envoyer des annonces : menu → Envoyer une annonce."
+          : "Attention : donne-moi le droit de publier des messages dans ce canal, sinon je ne pourrai pas y écrire."),
+    });
+  } else if (s === "left" || s === "kicked") {
+    await env.KV.delete(cle);
+    await tg(env, "sendMessage", { chat_id: Number(env.OWNER_ID), text: "Je ne suis plus dans « " + titre + " »." });
+  }
+}
+
+async function listerCanaux(env) {
+  const r = await env.KV.list({ prefix: "c:" });
+  const l = r.keys.map((k) => ({
+    id: k.name.slice(2),
+    titre: (k.metadata && k.metadata.t) || k.name.slice(2),
+  }));
+  const fixe = String(env.CHANNEL_ID || "").trim();
+  if (fixe && !l.some((x) => x.id === fixe)) l.push({ id: fixe, titre: fixe });
+  return l;
 }
 
 async function listerClients(env) {
@@ -270,16 +419,26 @@ async function listerClients(env) {
 
 /* ---------- Propriétaire : menus ---------- */
 
-const CLAVIER_MENU = {
-  inline_keyboard: [
-    [{ text: "Mes produits", callback_data: "list" }],
-    [{ text: "Ajouter un produit", callback_data: "add" }],
-    [{ text: "Envoyer une annonce", callback_data: "ann" }],
-  ],
-};
+function clavierMenu(d) {
+  const r = [];
+  if (d.p.includes("produits")) {
+    r.push([{ text: "Mes produits", callback_data: "list" }]);
+    r.push([{ text: "Ajouter un produit", callback_data: "add" }]);
+  }
+  if (d.p.includes("annonces")) {
+    r.push([{ text: "Envoyer une annonce", callback_data: "ann" }]);
+    r.push([{ text: "Mes canaux", callback_data: "cx" }]);
+  }
+  if (d.p.includes("equipe")) r.push([{ text: "Équipe et droits", callback_data: "eq" }]);
+  if (!r.length) r.push([{ text: "Rafraîchir", callback_data: "menu" }]);
+  return { inline_keyboard: r };
+}
 
-function montrerMenu(env, chat) {
-  return dire(env, chat, "Que veux-tu faire ?", CLAVIER_MENU);
+function montrerMenu(env, chat, d) {
+  const texte = d.p.length
+    ? "Que veux-tu faire ?"
+    : "Tu fais partie de l'équipe, mais aucun droit ne t'a encore été donné. Demande au propriétaire.";
+  return dire(env, chat, texte, clavierMenu(d));
 }
 
 async function montrerProduits(env, chat) {
@@ -290,10 +449,10 @@ async function montrerProduits(env, chat) {
   return dire(env, chat, "Tes produits (touche-en un pour le modifier) :", { inline_keyboard: rangees });
 }
 
-async function montrerProduit(env, chat, id) {
+async function montrerProduit(env, chat, id, d) {
   const { liste } = await chargerProduits(env);
   const p = liste.find((x) => Number(x.id) === id);
-  if (!p) return dire(env, chat, "Produit introuvable.", CLAVIER_MENU);
+  if (!p) return dire(env, chat, "Produit introuvable.", clavierMenu(d));
   return dire(env, chat, fiche(p), {
     inline_keyboard: [
       [
@@ -345,10 +504,10 @@ async function fichierExiste(env, chemin) {
   return r.ok;
 }
 
-async function montrerMedias(env, chat, id) {
+async function montrerMedias(env, chat, id, d) {
   const { liste } = await chargerProduits(env);
   const p = liste.find((x) => Number(x.id) === id);
-  if (!p) return dire(env, chat, "Produit introuvable.", CLAVIER_MENU);
+  if (!p) return dire(env, chat, "Produit introuvable.", clavierMenu(d));
   const m = listeMedias(p);
   const lignes = m.length
     ? m.map((x, i) => i + 1 + ". " + (x.type === "video" ? "vidéo" : "photo") + " — " + x.src).join("\n")
@@ -378,37 +537,132 @@ function clavierTermine(id) {
   return { inline_keyboard: [[{ text: "Terminé", callback_data: "media:" + id }]] };
 }
 
+/* ---------- Équipe : droits donnés à d'autres personnes ---------- */
+
+// Quel droit faut-il pour chaque bouton ?
+const DROIT_ACTION = {
+  list: "produits", prod: "produits", add: "produits", edit: "produits", del: "produits", delok: "produits",
+  media: "produits", madd: "produits", mdel: "produits", mtop: "produits",
+  ann: "annonces", dest: "annonces", go: "annonces", cx: "annonces",
+  eq: "equipe", eqa: "equipe", eqi: "equipe", eqm: "equipe", eqt: "equipe", eqd: "equipe", eqk: "equipe",
+};
+
+const DROITS = {
+  produits: "ajouter, modifier, supprimer des produits, photos et vidéos",
+  annonces: "envoyer des annonces sur les canaux et aux contacts",
+  equipe: "ajouter des personnes à l'équipe et gérer leurs droits (jamais plus que les siens)",
+};
+const NOMS_DROITS = { produits: "Produits", annonces: "Annonces", equipe: "Équipe" };
+
+// Un membre ne gère que des personnes qui n'ont pas plus de droits que lui (le propriétaire gère tout le monde)
+function peutGerer(d, cible) {
+  return d.proprio || cible.p.every((k) => d.p.includes(k));
+}
+
+function refusEquipe(env, chat) {
+  return dire(env, chat, "Tu ne peux pas modifier cette personne ni ce droit : tu ne peux gérer que des gens qui n'ont pas plus de droits que toi, et tu ne peux donner que tes propres droits.", {
+    inline_keyboard: [[{ text: "Équipe", callback_data: "eq" }]],
+  });
+}
+
+async function listerMembres(env) {
+  const r = await env.KV.list({ prefix: "m:" });
+  return r.keys.map((k) => ({
+    id: k.name.slice(2),
+    n: (k.metadata && k.metadata.n) || "ID " + k.name.slice(2),
+    p: (k.metadata && k.metadata.p) || [],
+  }));
+}
+
+async function lireMembre(env, id) {
+  const b = await env.KV.get("m:" + id);
+  return b ? JSON.parse(b) : null;
+}
+
+async function ecrireMembre(env, id, m) {
+  await env.KV.put("m:" + id, JSON.stringify(m), { metadata: { n: m.n, p: m.p } });
+}
+
+async function montrerEquipe(env, chat) {
+  const l = await listerMembres(env);
+  const lignes = l.length
+    ? l.map((x) => "• " + x.n + " : " + (x.p.length ? x.p.map((k) => NOMS_DROITS[k]).join(", ") : "aucun droit")).join("\n")
+    : "Personne pour l'instant.";
+  const rangees = l.map((x) => [{ text: x.n, callback_data: "eqm:" + x.id }]);
+  rangees.push([{ text: "Ajouter quelqu'un", callback_data: "eqa" }]);
+  rangees.push([{ text: "Menu", callback_data: "menu" }]);
+  return dire(env, chat, "Équipe (le propriétaire a tous les droits) :\n\n" + lignes, { inline_keyboard: rangees });
+}
+
+async function montrerMembre(env, chat, id, d) {
+  const m = await lireMembre(env, id);
+  if (!m) return dire(env, chat, "Cette personne n'est plus dans l'équipe.", { inline_keyboard: [[{ text: "Équipe", callback_data: "eq" }]] });
+  if (d && !d.proprio && (String(id) === String(chat) || !peutGerer(d, m))) return refusEquipe(env, chat);
+  const cles = Object.keys(DROITS).filter((k) => !d || d.proprio || d.p.includes(k));
+  const rangees = cles.map((k) => [
+    { text: (m.p.includes(k) ? "✅ " : "⬜ ") + NOMS_DROITS[k], callback_data: "eqt:" + id + ":" + k },
+  ]);
+  rangees.push([{ text: "Retirer de l'équipe", callback_data: "eqd:" + id }]);
+  rangees.push([{ text: "Retour", callback_data: "eq" }]);
+  return dire(
+    env,
+    chat,
+    m.n + "\nTouche un droit pour l'activer ou le retirer :\n\n" +
+      cles.map((k) => "• " + NOMS_DROITS[k] + " : " + DROITS[k]).join("\n"),
+    { inline_keyboard: rangees }
+  );
+}
+
+async function montrerCanaux(env, chat) {
+  const l = await listerCanaux(env);
+  const texte = l.length
+    ? "Canaux et groupes où je peux publier :\n\n" + l.map((x) => "• " + x.titre).join("\n")
+    : "Je ne suis dans aucun canal pour l'instant.";
+  return dire(
+    env,
+    chat,
+    texte +
+      "\n\nPour en ajouter un : dans ton canal, Administrateurs → Ajouter un administrateur → choisis le bot, avec le droit de publier des messages. Je le détecte tout seul.",
+    { inline_keyboard: [[{ text: "Menu", callback_data: "menu" }]] }
+  );
+}
+
 /* ---------- Propriétaire : boutons ---------- */
 
-async function bouton(env, q) {
+async function bouton(env, q, d) {
   await tg(env, "answerCallbackQuery", { callback_query_id: q.id });
-  if (!estProprio(env, q.from.id) || !q.message) return;
+  if (!q.message) return;
   const chat = q.message.chat.id;
   const [a, b, c] = (q.data || "").split(":");
 
+  const besoin = DROIT_ACTION[a];
+  if (besoin && !d.p.includes(besoin)) {
+    return dire(env, chat, "Tu n'as pas ce droit.", clavierMenu(d));
+  }
+
   if (a === "menu") {
-    await ecrireEtat(env, null);
-    return montrerMenu(env, chat);
+    await ecrireEtat(env, chat, null);
+    return montrerMenu(env, chat, d);
   }
   if (a === "list") return montrerProduits(env, chat);
-  if (a === "prod") return montrerProduit(env, chat, Number(b));
+  if (a === "prod") return montrerProduit(env, chat, Number(b), d);
 
   if (a === "add") {
-    await ecrireEtat(env, { step: "add_nom", data: {} });
+    await ecrireEtat(env, chat, { step: "add_nom", data: {} });
     return dire(env, chat, "Nom du produit ?\n(/annuler pour arrêter)");
   }
   if (a === "media") {
-    await ecrireEtat(env, null);
-    return montrerMedias(env, chat, Number(b));
+    await ecrireEtat(env, chat, null);
+    return montrerMedias(env, chat, Number(b), d);
   }
   if (a === "madd") {
     const id = Number(b);
     if (c === "img") {
-      await ecrireEtat(env, { step: "media_img", id });
+      await ecrireEtat(env, chat, { step: "media_img", id });
       return dire(env, chat, "Envoie la photo (tu peux en envoyer plusieurs à la suite).\n(/annuler pour arrêter)", clavierTermine(id));
     }
     if (c === "vid") {
-      await ecrireEtat(env, { step: "media_vid", id });
+      await ecrireEtat(env, chat, { step: "media_vid", id });
       return dire(
         env,
         chat,
@@ -431,12 +685,12 @@ async function bouton(env, q) {
       else p.medias.unshift(p.medias.splice(i, 1)[0]);
       majCouverture(p);
     }, a === "mdel" ? "Suppression d'un média du produit " + id : "Ordre des médias du produit " + id);
-    return montrerMedias(env, chat, id);
+    return montrerMedias(env, chat, id, d);
   }
   if (a === "edit") {
-    if (c === "img") return montrerMedias(env, chat, Number(b));
+    if (c === "img") return montrerMedias(env, chat, Number(b), d);
     if (!INVITES[c]) return;
-    await ecrireEtat(env, { step: "edit", id: Number(b), field: c });
+    await ecrireEtat(env, chat, { step: "edit", id: Number(b), field: c });
     return dire(env, chat, INVITES[c] + "\n(/annuler pour arrêter)");
   }
   if (a === "del") {
@@ -453,20 +707,108 @@ async function bouton(env, q) {
       const i = l.findIndex((x) => Number(x.id) === id);
       if (i >= 0) l.splice(i, 1);
     }, "Suppression du produit " + id);
-    return dire(env, chat, "Produit supprimé. Il disparaît de la boutique dans environ une minute.", CLAVIER_MENU);
+    return dire(env, chat, "Produit supprimé. Il disparaît de la boutique dans environ une minute.", clavierMenu(d));
+  }
+
+  if (a === "cx") return montrerCanaux(env, chat);
+
+  if (a === "eq") {
+    await ecrireEtat(env, chat, null);
+    return montrerEquipe(env, chat);
+  }
+  if (a === "eqa") {
+    await ecrireEtat(env, chat, { step: "eq_id" });
+    return dire(
+      env,
+      chat,
+      "Le plus simple : crée un lien d'invitation et envoie-le à la personne (elle l'ouvre et appuie sur Démarrer).\n\nSinon, avec quelqu'un qui a déjà démarré ce bot : transfère-moi un de ses messages, partage son contact, ou envoie son ID Telegram (@userinfobot).\n(/annuler pour arrêter)",
+      {
+        inline_keyboard: [
+          [{ text: "Créer un lien d'invitation", callback_data: "eqi" }],
+          [{ text: "Retour", callback_data: "eq" }],
+        ],
+      }
+    );
+  }
+  if (a === "eqi") {
+    const LETTRES = { p: "produits", a: "annonces", e: "equipe" };
+    const permis = (lettres) => [...lettres].every((x) => LETTRES[x] && (d.proprio || d.p.includes(LETTRES[x])));
+    if (!b) {
+      const choix = [
+        ["p", "Produits"],
+        ["a", "Annonces"],
+        ["pa", "Produits + annonces"],
+        ["pae", "Tout, y compris Équipe (peut ajouter des gens)"],
+      ].filter(([l]) => permis(l));
+      if (!choix.length) return dire(env, chat, "Tu n'as aucun droit à transmettre.");
+      return dire(env, chat, "Quels droits donner à cette personne ?", {
+        inline_keyboard: choix.map(([l, t]) => [{ text: t, callback_data: "eqi:" + l }]).concat([[{ text: "Retour", callback_data: "eq" }]]),
+      });
+    }
+    if (!b || !permis(b)) return refusEquipe(env, chat);
+    const droits = [...b].map((x) => LETTRES[x]);
+    const code = [...crypto.getRandomValues(new Uint8Array(8))].map((x) => x.toString(16).padStart(2, "0")).join("");
+    await env.KV.put("inv:" + code, JSON.stringify({ p: droits, par: chat }), { expirationTtl: 86400 });
+    const moi = await tg(env, "getMe", {});
+    const nomBot = moi && moi.result && moi.result.username;
+    if (!nomBot) {
+      await env.KV.delete("inv:" + code);
+      return dire(env, chat, "Je n'arrive pas à lire le nom de mon bot, réessaie dans un instant.");
+    }
+    return dire(
+      env,
+      chat,
+      "Lien d'invitation (droits : " + droits.map((k) => NOMS_DROITS[k]).join(" + ") + "). Valable 24 h, pour une seule personne :\n\n" +
+        "https://t.me/" + nomBot + "?start=m_" + code + "\n\nEnvoie-le à la personne : en l'ouvrant puis en appuyant sur Démarrer, elle rejoint l'équipe.",
+      { inline_keyboard: [[{ text: "Équipe", callback_data: "eq" }]] }
+    );
+  }
+  if (a === "eqm") return montrerMembre(env, chat, b, d);
+  if (a === "eqt") {
+    if (!DROITS[c]) return;
+    const mb = await lireMembre(env, b);
+    if (!mb) return montrerMembre(env, chat, b, d);
+    if (!d.proprio && (String(b) === String(chat) || !peutGerer(d, mb) || !d.p.includes(c))) return refusEquipe(env, chat);
+    const avait = mb.p.length > 0;
+    mb.p = mb.p.includes(c) ? mb.p.filter((x) => x !== c) : mb.p.concat(c);
+    await ecrireMembre(env, b, mb);
+    if (!avait && mb.p.length) {
+      await dire(env, Number(b), "Tu as maintenant accès à la gestion de la boutique. Envoie /start ici pour ouvrir le menu.");
+    }
+    return montrerMembre(env, chat, b, d);
+  }
+  if (a === "eqd" || a === "eqk") {
+    const mb = await lireMembre(env, b);
+    if (!mb) return montrerEquipe(env, chat);
+    if (!d.proprio && (String(b) === String(chat) || !peutGerer(d, mb))) return refusEquipe(env, chat);
+    if (a === "eqd") {
+      return dire(env, chat, "Retirer cette personne de l'équipe ?", {
+        inline_keyboard: [
+          [{ text: "Oui, retirer", callback_data: "eqk:" + b }],
+          [{ text: "Non", callback_data: "eqm:" + b }],
+        ],
+      });
+    }
+    await env.KV.delete("m:" + b);
+    await env.KV.delete("etat:" + b);
+    return montrerEquipe(env, chat);
   }
 
   if (a === "ann") return lancerAnnonce(env, chat);
 
   if (a === "dest") {
-    const st = await lireEtat(env);
+    const st = await lireEtat(env, chat);
     if (!st || st.step !== "ann_dest") return;
     st.data.dest = b;
+    st.data.cid = c || "";
     st.step = "ann_ok";
-    await ecrireEtat(env, st);
-    const n = (await listerClients(env)).length;
-    const cible =
-      b === "c" ? "le canal" : b === "u" ? n + " contact(s)" : "le canal et " + n + " contact(s)";
+    await ecrireEtat(env, chat, st);
+    let cible;
+    if (b === "u") cible = "tes contacts (ceux qui ont activé les annonces)";
+    else if (b === "c") {
+      const x = (await listerCanaux(env)).find((k) => String(k.id) === String(c));
+      cible = "« " + (x ? x.titre : c) + " »";
+    } else cible = "tous les canaux et tes contacts";
     return dire(env, chat, "Envoyer l'annonce à : " + cible + " ?", {
       inline_keyboard: [
         [{ text: "Envoyer", callback_data: "go" }],
@@ -476,41 +818,49 @@ async function bouton(env, q) {
   }
 
   if (a === "go") {
-    const st = await lireEtat(env);
+    const st = await lireEtat(env, chat);
     if (!st || st.step !== "ann_ok") return;
-    const { from, msg, dest } = st.data;
-    await ecrireEtat(env, null);
+    const { from, msg, dest, cid } = st.data;
+    await ecrireEtat(env, chat, null);
     const rapport = [];
 
+    // Canaux / groupes
+    let nbCanaux = 0;
     if (dest === "c" || dest === "b") {
-      const r = await tg(env, "copyMessage", { chat_id: env.CHANNEL_ID, from_chat_id: from, message_id: msg });
-      rapport.push(r.ok ? "Canal : envoyé" : "Canal : échec (" + (r.description || "erreur") + ")");
+      const canaux = await listerCanaux(env);
+      const cibles = dest === "c" ? canaux.filter((x) => String(x.id) === String(cid)) : canaux;
+      nbCanaux = cibles.length;
+      if (!cibles.length) rapport.push("Aucun canal trouvé.");
+      for (const x of cibles) {
+        const r = await tg(env, "copyMessage", { chat_id: x.id, from_chat_id: from, message_id: msg });
+        rapport.push("« " + x.titre + " » : " + (r.ok ? "envoyé" : "échec (" + (r.description || "erreur") + ")"));
+      }
     }
+
+    // Contacts (par lots, la suite part toute seule chaque minute)
     if (dest === "u" || dest === "b") {
       if (await env.KV.get("envoi")) {
         rapport.push("Contacts : un envoi est déjà en cours, réessaie plus tard");
       } else {
         const cibles = await listerClients(env);
         if (!cibles.length) {
-          rapport.push("Contacts : personne n'est abonné pour l'instant");
+          rapport.push("Contacts : personne n'a activé les annonces pour l'instant");
         } else {
-          await env.KV.put(
-            "envoi",
-            JSON.stringify({ from, msg, cibles, idx: 0, envoyes: 0, echecs: 0, chat })
-          );
+          await env.KV.put("envoi", JSON.stringify({ from, msg, cibles, idx: 0, envoyes: 0, echecs: 0, chat }));
           rapport.push("Contacts : envoi lancé vers " + cibles.length + " personne(s)");
         }
       }
     }
-    await dire(env, chat, rapport.join("\n"), CLAVIER_MENU);
-    return traiterEnvoi(env);
+    await dire(env, chat, rapport.join("\n"), clavierMenu(d));
+    // Premier lot tout de suite, sauf si beaucoup de canaux (limite d'appels par exécution)
+    if (nbCanaux <= 5) return traiterEnvoi(env);
   }
 }
 
 /* ---------- Propriétaire : messages ---------- */
 
 async function lancerAnnonce(env, chat) {
-  await ecrireEtat(env, { step: "ann_msg", data: {} });
+  await ecrireEtat(env, chat, { step: "ann_msg", data: {} });
   return dire(
     env,
     chat,
@@ -518,32 +868,71 @@ async function lancerAnnonce(env, chat) {
   );
 }
 
-async function messageProprio(env, m) {
+async function messageProprio(env, m, d) {
   const chat = m.chat.id;
   const texte = (m.text || "").trim();
 
   if (texte === "/annuler") {
-    await ecrireEtat(env, null);
-    return dire(env, chat, "Annulé.", CLAVIER_MENU);
+    await ecrireEtat(env, chat, null);
+    return dire(env, chat, "Annulé.", clavierMenu(d));
   }
   if (texte === "/start" || texte === "/menu") {
-    await ecrireEtat(env, null);
-    return montrerMenu(env, chat);
+    await ecrireEtat(env, chat, null);
+    return montrerMenu(env, chat, d);
   }
-  if (texte === "/produits") return montrerProduits(env, chat);
-  if (texte === "/annonce") return lancerAnnonce(env, chat);
+  const refus = () => dire(env, chat, "Tu n'as pas ce droit.", clavierMenu(d));
+  if (texte === "/produits") return d.p.includes("produits") ? montrerProduits(env, chat) : refus();
+  if (texte === "/annonce") return d.p.includes("annonces") ? lancerAnnonce(env, chat) : refus();
+  if (texte === "/equipe") return d.p.includes("equipe") ? montrerEquipe(env, chat) : refus();
 
-  const st = await lireEtat(env);
-  if (!st) return montrerMenu(env, chat);
+  const st = await lireEtat(env, chat);
+  if (!st) return montrerMenu(env, chat, d);
+
+  // Le droit est revérifié à chaque étape (il a pu être retiré entre-temps)
+  const droitEtape = st.step.startsWith("ann_") ? "annonces" : st.step.startsWith("eq_") ? "equipe" : "produits";
+  if (!d.p.includes(droitEtape)) {
+    await ecrireEtat(env, chat, null);
+    return dire(env, chat, "Tu n'as plus ce droit.", clavierMenu(d));
+  }
+
+  if (st.step === "eq_id") {
+    const f = m.forward_origin && m.forward_origin.type === "user" ? m.forward_origin.sender_user : m.forward_from || null;
+    let id = null;
+    let nom = "";
+    if (f && f.id) {
+      id = f.id;
+      nom = f.first_name || "";
+    } else if (m.contact && m.contact.user_id) {
+      id = m.contact.user_id;
+      nom = m.contact.first_name || "";
+    } else if (/^\d{5,15}$/.test(texte)) {
+      id = Number(texte);
+    }
+    if (!id) {
+      return dire(
+        env,
+        chat,
+        m.forward_origin && m.forward_origin.type === "hidden_user"
+          ? "Cette personne cache son profil, je ne peux pas lire son ID. Demande-lui son ID (via @userinfobot) et envoie-le moi."
+          : "Je n'ai pas trouvé son ID. Transfère-moi un de ses messages, partage son contact, ou envoie son ID (des chiffres)."
+      );
+    }
+    if (estProprio(env, id)) return dire(env, chat, "Toi, tu as déjà tous les droits.");
+    await ecrireEtat(env, chat, null);
+    if (!(await lireMembre(env, id))) await ecrireMembre(env, id, { n: nom || "ID " + id, p: [] });
+    return montrerMembre(env, chat, id, d);
+  }
 
   if (st.step === "ann_msg") {
     st.data = { from: chat, msg: m.message_id };
     st.step = "ann_dest";
-    await ecrireEtat(env, st);
-    const rangees = [];
-    if (env.CHANNEL_ID) rangees.push([{ text: "Sur le canal", callback_data: "dest:c" }]);
-    rangees.push([{ text: "Aux contacts du bot", callback_data: "dest:u" }]);
-    if (env.CHANNEL_ID) rangees.push([{ text: "Canal + contacts", callback_data: "dest:b" }]);
+    await ecrireEtat(env, chat, st);
+    const canaux = await listerCanaux(env);
+    const rangees = [[{ text: "Aux contacts du bot", callback_data: "dest:u" }]];
+    canaux.forEach((x) => rangees.push([{ text: "Sur « " + x.titre + " »", callback_data: "dest:c:" + x.id }]));
+    if (canaux.length) {
+      rangees.push([{ text: canaux.length === 1 ? "Canal + contacts" : "Tous les canaux + contacts", callback_data: "dest:b" }]);
+    }
     rangees.push([{ text: "Annuler", callback_data: "menu" }]);
     return dire(env, chat, "Où envoyer cette annonce ?", { inline_keyboard: rangees });
   }
@@ -592,7 +981,7 @@ async function messageProprio(env, m) {
     if (!texte) return dire(env, chat, "Envoie le nom en texte.");
     st.data.nom = texte;
     st.step = "add_opts";
-    await ecrireEtat(env, st);
+    await ecrireEtat(env, chat, st);
     return dire(env, chat, INVITES.opts);
   }
   if (st.step === "add_opts") {
@@ -600,14 +989,14 @@ async function messageProprio(env, m) {
     if (!opts.length) return dire(env, chat, "Je n'ai pas compris. Exemple :\n20 € | 100g\n50 € | 300g");
     st.data.options = opts;
     st.step = "add_desc";
-    await ecrireEtat(env, st);
+    await ecrireEtat(env, chat, st);
     return dire(env, chat, "Description du produit ?");
   }
   if (st.step === "add_desc") {
     if (!texte) return dire(env, chat, "Envoie la description en texte.");
     st.data.description = texte;
     st.step = "add_photo";
-    await ecrireEtat(env, st);
+    await ecrireEtat(env, chat, st);
     return dire(env, chat, "Envoie la photo du produit, ou /passer pour mettre « coming soon » pour l'instant.");
   }
   if (st.step === "add_photo") {
@@ -627,9 +1016,9 @@ async function messageProprio(env, m) {
         if (p) p.image = chemin;
       }, "Photo du produit " + cree.id);
     }
-    await ecrireEtat(env, null);
+    await ecrireEtat(env, chat, null);
     await dire(env, chat, "Produit ajouté. Il apparaît sur la boutique dans environ une minute.");
-    return montrerProduit(env, chat, cree.id);
+    return montrerProduit(env, chat, cree.id, d);
   }
 
   if (st.step === "edit") {
@@ -661,9 +1050,9 @@ async function messageProprio(env, m) {
         }
       }, "Modification du produit " + id);
     }
-    await ecrireEtat(env, null);
+    await ecrireEtat(env, chat, null);
     await dire(env, chat, "C'est modifié. Visible sur la boutique dans environ une minute.");
-    return montrerProduit(env, chat, id);
+    return montrerProduit(env, chat, id, d);
   }
 }
 
@@ -687,7 +1076,7 @@ async function traiterEnvoi(env) {
         if (r.error_code === 403) bloques.push(id);
       }
     }
-    for (const id of bloques.slice(0, 10)) await env.KV.delete("u:" + id);
+    for (const id of bloques.slice(0, 5)) await env.KV.delete("u:" + id);
 
     job.idx += lot.length;
     if (job.idx >= job.cibles.length) {
