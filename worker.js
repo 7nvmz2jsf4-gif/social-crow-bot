@@ -10,6 +10,7 @@
 const BRANCH = "main";
 const FICHIER = "products.json";
 const IMAGE_PAR_DEFAUT = "coming-soon.png.PNG";
+const TEXTE_BOUTON = "🛍 Ouvrir la boutique"; // texte du bouton sous les annonces
 const LOT = 15; // envois par minute en dehors du premier lot (limite Cloudflare gratuit : 50 appels par exécution)
 const GH = "https://api.github.com";
 
@@ -623,7 +624,7 @@ function clavierTermine(id) {
 const DROIT_ACTION = {
   list: "produits", prod: "produits", add: "produits", edit: "produits", del: "produits", delok: "produits",
   media: "produits", madd: "produits", mdel: "produits", mtop: "produits",
-  ann: "annonces", dest: "annonces", go: "annonces", cx: "annonces", ct: "annonces",
+  ann: "annonces", dest: "annonces", go: "annonces", cx: "annonces", ct: "annonces", bq: "annonces",
   eq: "equipe", eqa: "equipe", eqi: "equipe", eqm: "equipe", eqt: "equipe", eqd: "equipe", eqk: "equipe",
 };
 
@@ -877,6 +878,17 @@ async function bouton(env, q, d) {
   if (a === "ann") return lancerAnnonce(env, chat, b);
   if (a === "ct") return montrerContacts(env, chat);
 
+  if (a === "bq") {
+    const st = await lireEtat(env, chat);
+    if (!st || st.step !== "ann_ok") return;
+    st.data.bouton = !st.data.bouton;
+    await ecrireEtat(env, chat, st);
+    if (q.message && q.message.message_id) {
+      await tg(env, "editMessageReplyMarkup", { chat_id: chat, message_id: q.message.message_id, reply_markup: clavierRecap(st.data) });
+    }
+    return;
+  }
+
   if (a === "dest") {
     const st = await lireEtat(env, chat);
     if (!st || st.step !== "ann_dest") return;
@@ -890,7 +902,7 @@ async function bouton(env, q, d) {
   if (a === "go") {
     const st = await lireEtat(env, chat);
     if (!st || st.step !== "ann_ok") return;
-    const { from, msg, dest, cid } = st.data;
+    const { from, msg, dest, cid, bouton: avecBouton } = st.data;
     await ecrireEtat(env, chat, null);
     const rapport = [];
 
@@ -901,8 +913,11 @@ async function bouton(env, q, d) {
       const cibles = dest === "c" ? canaux.filter((x) => String(x.id) === String(cid)) : canaux;
       nbCanaux = cibles.length;
       if (!cibles.length) rapport.push("Aucun canal trouvé.");
+      const lien = avecBouton && cibles.length ? await lienBoutiqueCanal(env) : null;
       for (const x of cibles) {
-        const r = await tg(env, "copyMessage", { chat_id: x.id, from_chat_id: from, message_id: msg });
+        const corps = { chat_id: x.id, from_chat_id: from, message_id: msg };
+        if (lien) corps.reply_markup = { inline_keyboard: [[{ text: TEXTE_BOUTON, url: lien }]] };
+        const r = await tg(env, "copyMessage", corps);
         rapport.push("« " + x.titre + " » : " + (r.ok ? "envoyé" : "échec (" + (r.description || "erreur") + ")"));
       }
     }
@@ -916,7 +931,7 @@ async function bouton(env, q, d) {
         if (!cibles.length) {
           rapport.push("Contacts : personne n'a activé les annonces pour l'instant");
         } else {
-          await env.KV.put("envoi", JSON.stringify({ from, msg, cibles, idx: 0, envoyes: 0, echecs: 0, chat }));
+          await env.KV.put("envoi", JSON.stringify({ from, msg, cibles, idx: 0, envoyes: 0, echecs: 0, chat, bouton: !!avecBouton }));
           rapport.push("Contacts : envoi lancé vers " + cibles.length + " personne(s)");
         }
       }
@@ -928,6 +943,29 @@ async function bouton(env, q, d) {
 }
 
 /* ---------- Propriétaire : messages ---------- */
+
+// Lien qui ouvre la boutique depuis un canal (un bouton « web_app » n'est pas autorisé dans un canal).
+// Variable facultative LIEN_BOUTIQUE pour imposer un lien ; sinon lien de la Mini App principale du bot.
+async function lienBoutiqueCanal(env) {
+  if (env.LIEN_BOUTIQUE) return String(env.LIEN_BOUTIQUE).trim();
+  let nom = await env.KV.get("botnom");
+  if (!nom) {
+    const r = await tg(env, "getMe", {});
+    nom = r && r.result && r.result.username;
+    if (nom) await env.KV.put("botnom", nom, { expirationTtl: 86400 });
+  }
+  return nom ? "https://t.me/" + nom + "?startapp" : null;
+}
+
+function clavierRecap(data) {
+  return {
+    inline_keyboard: [
+      [{ text: "Envoyer", callback_data: "go" }],
+      [{ text: (data.bouton ? "✅" : "⬜") + " Bouton « Ouvrir la boutique » sous le message", callback_data: "bq" }],
+      [{ text: "Annuler", callback_data: "menu" }],
+    ],
+  };
+}
 
 function choixAnnonce(env, chat) {
   return dire(env, chat, "Quelle annonce veux-tu envoyer ?", {
@@ -972,12 +1010,7 @@ async function recapAnnonce(env, chat, data) {
   } else {
     cible = "tes " + canaux.length + " canaux et " + nbContacts + " contact(s)";
   }
-  return dire(env, chat, "Envoyer l'annonce à : " + cible + " ?", {
-    inline_keyboard: [
-      [{ text: "Envoyer", callback_data: "go" }],
-      [{ text: "Annuler", callback_data: "menu" }],
-    ],
-  });
+  return dire(env, chat, "Envoyer l'annonce à : " + cible + " ?", clavierRecap(data));
 }
 
 async function messageProprio(env, m, d) {
@@ -1038,7 +1071,7 @@ async function messageProprio(env, m, d) {
 
   if (st.step === "ann_msg") {
     const mode = (st.data && st.data.mode) || "m";
-    st.data = { from: chat, msg: m.message_id, mode };
+    st.data = { from: chat, msg: m.message_id, mode, bouton: true };
     if (mode === "m") {
       st.data.dest = "u";
       st.step = "ann_ok";
@@ -1189,8 +1222,11 @@ async function traiterEnvoi(env) {
     const lot = job.cibles.slice(job.idx, job.idx + LOT);
     const bloques = [];
 
+    const marque = job.bouton && env.SHOP_URL ? { inline_keyboard: [[{ text: TEXTE_BOUTON, web_app: { url: env.SHOP_URL } }]] } : null;
     for (const id of lot) {
-      const r = await tg(env, "copyMessage", { chat_id: id, from_chat_id: job.from, message_id: job.msg });
+      const corps = { chat_id: id, from_chat_id: job.from, message_id: job.msg };
+      if (marque) corps.reply_markup = marque;
+      const r = await tg(env, "copyMessage", corps);
       if (r.ok) job.envoyes++;
       else {
         job.echecs++;
