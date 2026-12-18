@@ -11,6 +11,7 @@ const BRANCH = "main";
 const FICHIER = "products.json";
 const IMAGE_PAR_DEFAUT = "coming-soon.png.PNG";
 const TEXTE_BOUTON = "🛍 Ouvrir la boutique"; // texte du bouton sous les annonces
+const TEXTE_MENU = "Boutique"; // texte du bouton en bas du chat avec le bot
 const LOT = 15; // envois par minute en dehors du premier lot (limite Cloudflare gratuit : 50 appels par exécution)
 const GH = "https://api.github.com";
 
@@ -130,6 +131,31 @@ async function installer(env, url) {
       secret_token: secret,
       allowed_updates: ["message", "callback_query", "my_chat_member"],
     });
+    // Bouton « Boutique » en bas du chat (au lieu du lien brut) et liste des commandes
+    const boutique = String(env.SHOP_URL || "").trim();
+    if (boutique) {
+      rapport.boutonBoutique = await tg(env, "setChatMenuButton", {
+        menu_button: { type: "web_app", text: TEXTE_MENU, web_app: { url: boutique } },
+      });
+    } else {
+      rapport.boutonBoutique = "SHOP_URL manquant : bouton non réglé";
+    }
+    rapport.commandes = await tg(env, "setMyCommands", {
+      commands: [{ command: "start", description: "Ouvrir la boutique" }],
+    });
+    if (env.OWNER_ID) {
+      rapport.commandesProprietaire = await tg(env, "setMyCommands", {
+        commands: [
+          { command: "start", description: "Menu" },
+          { command: "produits", description: "Mes produits" },
+          { command: "annonce", description: "Envoyer une annonce" },
+          { command: "contacts", description: "Mes contacts" },
+          { command: "equipe", description: "Équipe et droits" },
+          { command: "annuler", description: "Annuler l'action en cours" },
+        ],
+        scope: { type: "chat", chat_id: Number(env.OWNER_ID) },
+      });
+    }
     rapport.configuration = {
       BOT_TOKEN: !!jeton(env),
       GITHUB_TOKEN: !!env.GITHUB_TOKEN,
@@ -920,7 +946,20 @@ async function bouton(env, q, d) {
         const corps = { chat_id: x.id, from_chat_id: from, message_id: msg };
         if (lien) corps.reply_markup = { inline_keyboard: [[{ text: TEXTE_BOUTON, url: lien }]] };
         const r = await tg(env, "copyMessage", corps);
-        rapport.push("« " + x.titre + " » : " + (r.ok ? "envoyé" : "échec (" + (r.description || "erreur") + ")"));
+        if (r.ok) {
+          rapport.push("« " + x.titre + " » : envoyé");
+          continue;
+        }
+        const desc = r.description || "erreur";
+        if (/chat not found|kicked|not a member/i.test(desc)) {
+          // Je ne suis pas (ou plus) dans ce canal (par ex. retenu avec un ancien bot) : on l'oublie
+          await env.KV.delete("c:" + x.id);
+          rapport.push("« " + x.titre + " » : je n'y suis pas (ou plus). Ajoute-moi comme administrateur de ce canal, avec le droit de publier : je le retiendrai tout seul.");
+        } else if (/rights|forbidden|write/i.test(desc)) {
+          rapport.push("« " + x.titre + " » : je n'ai pas le droit d'y publier. Donne-moi le droit « Publier des messages » (Administrateurs → mon bot).");
+        } else {
+          rapport.push("« " + x.titre + " » : échec (" + desc + ")");
+        }
       }
     }
 
