@@ -122,6 +122,8 @@ async function installer(env, url) {
   }
   const rapport = {};
   try {
+    // Nouveau token / nouveau bot : on oublie le nom du bot gardé en mémoire (lien des annonces)
+    await env.KV.delete("botnom");
     rapport.getMe = await tg(env, "getMe", {});
     rapport.setWebhook = await tg(env, "setWebhook", {
       url: url.origin + "/",
