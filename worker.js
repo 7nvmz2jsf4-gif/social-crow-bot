@@ -19,6 +19,7 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === "/inscrire") return inscrire(req, env);
+    if (url.pathname === "/acces") return acces(req, env);
     if (req.method === "GET" && url.pathname === "/setup") return installer(env, url);
     if (req.method !== "POST") return new Response("ok");
     if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== String(env.WEBHOOK_SECRET || "").trim()) {
@@ -58,7 +59,7 @@ export default {
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "content-type",
 };
 
@@ -114,6 +115,126 @@ async function inscrire(req, env) {
   }
 }
 
+/* ---------- Code d'accès à l'entrée de la boutique ---------- */
+
+const MAX_ESSAIS = 5; // essais ratés avant blocage de 15 minutes
+const JOURS_JETON = 7; // durée pendant laquelle un téléphone retient le code
+const LONGUEUR_CODE = 4; // nombre de chiffres du code d'accès
+const ENC = new TextEncoder();
+
+function versHex(octets) {
+  return [...octets].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Comparaison à temps constant
+function egal(a, b) {
+  a = String(a);
+  b = String(b);
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+function cleAcces(env) {
+  return ENC.encode(String(env.WEBHOOK_SECRET || "").trim());
+}
+
+// Le code n'est jamais gardé en clair : seulement une empreinte, inutilisable sans le secret du bot
+async function hashCode(env, code) {
+  return versHex(await hmac(cleAcces(env), ENC.encode("code:" + code)));
+}
+
+async function lireAcces(env) {
+  const brut = await env.KV.get("acces");
+  if (!brut) return null;
+  try {
+    return JSON.parse(brut);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function lireVersionAcces(env) {
+  return Number(await env.KV.get("acces_v")) || 0;
+}
+
+// Chaque changement augmente la version : les codes retenus sur les téléphones deviennent invalides
+async function definirAcces(env, h, n) {
+  const v = (await lireVersionAcces(env)) + 1;
+  await env.KV.put("acces", JSON.stringify({ h, n }));
+  await env.KV.put("acces_v", String(v));
+}
+
+async function retirerAcces(env) {
+  await env.KV.delete("acces");
+  await env.KV.put("acces_v", String((await lireVersionAcces(env)) + 1));
+}
+
+async function deconnecterTous(env) {
+  await env.KV.put("acces_v", String((await lireVersionAcces(env)) + 1));
+}
+
+async function creerJeton(env, v) {
+  const exp = Date.now() + JOURS_JETON * 86400000;
+  return exp + "." + versHex(await hmac(cleAcces(env), ENC.encode("jeton:" + v + ":" + exp)));
+}
+
+async function jetonValide(env, jeton, v) {
+  const [exp, sig] = String(jeton || "").split(".");
+  if (!exp || !sig || !(Number(exp) > Date.now())) return false;
+  return egal(sig, versHex(await hmac(cleAcces(env), ENC.encode("jeton:" + v + ":" + exp))));
+}
+
+async function acces(req, env) {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+  const conf = await lireAcces(env);
+  if (req.method === "GET") return repJson({ actif: !!conf, longueur: conf ? conf.n : 0 });
+  if (req.method !== "POST") return repJson({ ok: false }, 405);
+  let corps;
+  try {
+    corps = await req.json();
+  } catch (e) {
+    return repJson({ ok: false, erreur: "requête invalide" }, 400);
+  }
+  if (!conf) return repJson({ actif: false, ok: true });
+  if (!String(env.WEBHOOK_SECRET || "").trim()) return repJson({ ok: false, erreur: "configuration" }, 500);
+
+  const v = await lireVersionAcces(env);
+  if (corps.jeton) return repJson({ actif: true, ok: await jetonValide(env, corps.jeton, v) });
+
+  // Les essais ratés sont comptés par adresse IP et, si possible, par compte Telegram
+  const user = corps.initData ? await verifierInitData(env, String(corps.initData)) : null;
+  const idents = ["ip:" + (req.headers.get("CF-Connecting-IP") || "?")];
+  if (user) idents.push("tg:" + user.id);
+  let essais = 0;
+  for (const i of idents) essais = Math.max(essais, Number(await env.KV.get("try:" + i)) || 0);
+  if (essais >= MAX_ESSAIS) return repJson({ actif: true, ok: false, verrouille: true, minutes: 15 });
+
+  const code = String(corps.code || "");
+  if (/^\d+$/.test(code) && code.length === conf.n && egal(await hashCode(env, code), conf.h)) {
+    for (const i of idents) await env.KV.delete("try:" + i);
+    return repJson({ actif: true, ok: true, jeton: await creerJeton(env, v) });
+  }
+  const n = essais + 1;
+  for (const i of idents) await env.KV.put("try:" + i, String(n), { expirationTtl: 900 });
+  return repJson({ actif: true, ok: false, restant: Math.max(0, MAX_ESSAIS - n), verrouille: n >= MAX_ESSAIS, minutes: 15 });
+}
+
+async function montrerCode(env, chat) {
+  const conf = await lireAcces(env);
+  const texte = conf
+    ? "Code d'accès à la boutique : activé (" + conf.n + " chiffres).\nChaque personne doit le saisir à l'ouverture ; son téléphone le retient " + JOURS_JETON + " jours."
+    : "Code d'accès à la boutique : désactivé. La boutique est ouverte à tous.";
+  const r = [[{ text: conf ? "Changer le code" : "Définir un code", callback_data: "cd:n" }]];
+  if (conf) {
+    r.push([{ text: "Tout le monde le ressaisit", callback_data: "cd:x" }]);
+    r.push([{ text: "Désactiver le code", callback_data: "cd:o" }]);
+  }
+  r.push([{ text: "Menu", callback_data: "menu" }]);
+  return dire(env, chat, texte, { inline_keyboard: r });
+}
+
 /* ---------- Installation du webhook (sans taper le token dans un lien) ---------- */
 
 async function installer(env, url) {
@@ -151,6 +272,7 @@ async function installer(env, url) {
           { command: "annonce", description: "Envoyer une annonce" },
           { command: "contacts", description: "Mes contacts" },
           { command: "equipe", description: "Équipe et droits" },
+          { command: "code", description: "Code d'accès à la boutique" },
           { command: "annuler", description: "Annuler l'action en cours" },
         ],
         scope: { type: "chat", chat_id: Number(env.OWNER_ID) },
@@ -539,6 +661,7 @@ function clavierMenu(d) {
     ]);
   }
   if (d.p.includes("equipe")) r.push([{ text: "Équipe et droits", callback_data: "eq" }]);
+  if (d.proprio) r.push([{ text: "Code d'accès", callback_data: "cd" }]);
   if (!r.length) r.push([{ text: "Rafraîchir", callback_data: "menu" }]);
   return { inline_keyboard: r };
 }
@@ -747,6 +870,35 @@ async function bouton(env, q, d) {
   const besoin = DROIT_ACTION[a];
   if (besoin && !d.p.includes(besoin)) {
     return dire(env, chat, "Tu n'as pas ce droit.", clavierMenu(d));
+  }
+
+  if (a === "cd") {
+    if (!d.proprio) return dire(env, chat, "Réservé au propriétaire.", clavierMenu(d));
+    if (b === "n") {
+      await ecrireEtat(env, chat, { step: "code_new" });
+      return dire(env, chat, "Envoie le nouveau code : " + LONGUEUR_CODE + " chiffres, rien d'autre. Je supprime ton message juste après.\n(/annuler pour arrêter)");
+    }
+    if (b === "x") {
+      await deconnecterTous(env);
+      return dire(env, chat, "Fait : tout le monde devra ressaisir le code à la prochaine ouverture.", {
+        inline_keyboard: [[{ text: "Code d'accès", callback_data: "cd" }]],
+      });
+    }
+    if (b === "o") {
+      return dire(env, chat, "Désactiver le code ? La boutique sera ouverte à tout le monde.", {
+        inline_keyboard: [
+          [{ text: "Oui, désactiver", callback_data: "cd:oo" }],
+          [{ text: "Non", callback_data: "cd" }],
+        ],
+      });
+    }
+    if (b === "oo") {
+      await retirerAcces(env);
+      return dire(env, chat, "Code désactivé : la boutique est ouverte à tous.", {
+        inline_keyboard: [[{ text: "Code d'accès", callback_data: "cd" }]],
+      });
+    }
+    return montrerCode(env, chat);
   }
 
   if (a === "menu") {
@@ -1071,15 +1223,37 @@ async function messageProprio(env, m, d) {
   if (texte === "/annonce") return d.p.includes("annonces") ? lancerAnnonce(env, chat) : refus();
   if (texte === "/contacts") return d.p.includes("annonces") ? montrerContacts(env, chat) : refus();
   if (texte === "/equipe") return d.p.includes("equipe") ? montrerEquipe(env, chat) : refus();
+  if (texte === "/code") return d.proprio ? montrerCode(env, chat) : dire(env, chat, "Réservé au propriétaire.", clavierMenu(d));
 
   const st = await lireEtat(env, chat);
   if (!st) return montrerMenu(env, chat, d);
 
   // Le droit est revérifié à chaque étape (il a pu être retiré entre-temps)
   const droitEtape = st.step.startsWith("ann_") ? "annonces" : st.step.startsWith("eq_") ? "equipe" : "produits";
-  if (!d.p.includes(droitEtape)) {
+  if (st.step.startsWith("code_") ? !d.proprio : !d.p.includes(droitEtape)) {
     await ecrireEtat(env, chat, null);
     return dire(env, chat, "Tu n'as plus ce droit.", clavierMenu(d));
+  }
+
+  if (st.step === "code_new" || st.step === "code_conf") {
+    // Le message qui contient le code est supprimé de la discussion
+    try {
+      await tg(env, "deleteMessage", { chat_id: chat, message_id: m.message_id });
+    } catch (e) {}
+    if (st.step === "code_new") {
+      if (!new RegExp("^\\d{" + LONGUEUR_CODE + "}$").test(texte)) {
+        return dire(env, chat, "Le code doit faire " + LONGUEUR_CODE + " chiffres, rien d'autre. Réessaie.");
+      }
+      await ecrireEtat(env, chat, { step: "code_conf", data: { h: await hashCode(env, texte), n: texte.length } });
+      return dire(env, chat, "Renvoie le même code pour confirmer.\n(/annuler pour arrêter)");
+    }
+    if (!egal(await hashCode(env, texte), st.data.h)) {
+      await ecrireEtat(env, chat, { step: "code_new" });
+      return dire(env, chat, "Les deux codes sont différents. On recommence : envoie le nouveau code.");
+    }
+    await definirAcces(env, st.data.h, st.data.n);
+    await ecrireEtat(env, chat, null);
+    return dire(env, chat, "Code mis à jour (" + st.data.n + " chiffres). Tout le monde devra le ressaisir. Pense à le donner à tes clients.", clavierMenu(d));
   }
 
   if (st.step === "eq_id") {
