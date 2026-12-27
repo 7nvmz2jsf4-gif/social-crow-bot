@@ -819,7 +819,7 @@ const DROIT_ACTION = {
   media: "produits", madd: "produits", mdel: "produits", mtop: "produits",
   ann: "annonces", dest: "annonces", go: "annonces", cx: "annonces", ct: "annonces", bq: "annonces",
   eq: "equipe", eqa: "equipe", eqi: "equipe", eqm: "equipe", eqt: "equipe", eqd: "equipe", eqk: "equipe",
-  prl: "promos", prv: "promos", prt: "promos", prd: "promos", prb: "promos", pre: "promos", prm: "promos",
+  prl: "promos", prn: "promos", prv: "promos", prt: "promos", prd: "promos", prb: "promos", pre: "promos", prm: "promos",
 };
 
 const DROITS = {
