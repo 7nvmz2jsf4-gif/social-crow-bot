@@ -16,6 +16,7 @@ export default {
     const url = new URL(req.url);
     if (url.pathname === "/inscrire") return inscrire(req, env);
     if (url.pathname === "/acces") return acces(req, env);
+    if (url.searchParams.has("avis")) return avis(req, env);
     if (url.pathname === "/promo") return promo(req, env);
     if (req.method === "GET" && url.pathname === "/setup") return installer(env, url);
     if (req.method !== "POST") return new Response("ok");
