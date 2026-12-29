@@ -1659,3 +1659,45 @@ async function supprimerAvis(env, chat, pid, uid, d) {
   return dire(env, chat, "Avis supprimé.");
 }
 
+
+/* ---------- Fond de la boutique (/fond) ---------- */
+const promoSansFond = promo;
+promo = async function (req, env) {
+  if (!new URL(req.url).searchParams.has("fond")) return promoSansFond(req, env);
+  const r = await env.KV.getWithMetadata("fond", "arrayBuffer");
+  if (!r.value) return new Response("aucun fond", { status: 404 });
+  return new Response(r.value, {
+    headers: { "content-type": (r.metadata && r.metadata.type) || "image/jpeg", "cache-control": "no-store" },
+  });
+};
+
+const messageSansFond = messageProprio;
+messageProprio = async function (env, m, d) {
+  const chat = m.chat.id;
+  const texte = (m.text || "").trim();
+
+  if (texte === "/fond") {
+    if (!d.proprio) return dire(env, chat, "Réservé au propriétaire.");
+    await ecrireEtat(env, chat, { step: "fond" });
+    return dire(env, chat, "Envoie la photo du nouveau fond.\n/fondoff pour remettre le fond d'origine, /annuler pour arrêter.");
+  }
+  if (texte === "/fondoff" && d.proprio) {
+    await env.KV.delete("fond");
+    await ecrireEtat(env, chat, null);
+    return dire(env, chat, "Fond d'origine remis.");
+  }
+
+  const st = await lireEtat(env, chat);
+  if (!st || st.step !== "fond" || !d.proprio || texte.startsWith("/")) return messageSansFond(env, m, d);
+
+  const fileId = trouverImage(m);
+  if (!fileId) return dire(env, chat, "Envoie une photo, ou /annuler.");
+  const info = await tg(env, "getFile", { file_id: fileId });
+  if (!info.ok) return dire(env, chat, "Photo illisible, réessaie avec une plus petite.");
+  const res = await fetch("https://api.telegram.org/file/bot" + jeton(env) + "/" + info.result.file_path);
+  if (!res.ok) return dire(env, chat, "Téléchargement impossible, réessaie.");
+  const type = info.result.file_path.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
+  await env.KV.put("fond", await res.arrayBuffer(), { metadata: { type } });
+  await ecrireEtat(env, chat, null);
+  return dire(env, chat, "Fond changé. Rouvre la boutique dans une minute.");
+};
