@@ -1701,3 +1701,43 @@ messageProprio = async function (env, m, d) {
   await ecrireEtat(env, chat, null);
   return dire(env, chat, "Fond changé. Rouvre la boutique dans une minute.");
 };
+
+
+/* ---------- Contacts détaillés ---------- */
+montrerContacts = async function (env, chat) {
+  const tous = await listerContacts(env);
+  const recents = tous.sort((a, b) => b.t - a.t).slice(0, 20);
+  const lignes = [];
+  for (const x of recents) {
+    const r = await tg(env, "getChat", { chat_id: Number(x.id) });
+    const c = (r && r.ok && r.result) || {};
+    const nom = [c.first_name || x.n, c.last_name].filter(Boolean).join(" ") || "Sans nom";
+    const tel = await env.KV.get("tel:" + x.id);
+    lignes.push(
+      "• " + nom + (c.username ? " — @" + c.username : " — pas de @") +
+      "\n   ID " + x.id + (tel ? " · " + tel : "") + (x.t ? " · " + ilYa(Date.now() - x.t) : "")
+    );
+  }
+  return dire(env, chat, "Contacts du bot : " + tous.length + " (20 derniers)\n\n" + (lignes.join("\n\n") || "Personne pour l'instant."), {
+    inline_keyboard: [[{ text: "Annonce privée", callback_data: "ann:m" }], [{ text: "Menu", callback_data: "menu" }]],
+  });
+};
+
+const messageClientAvant = messageClient;
+messageClient = async function (env, m) {
+  const id = m.chat.id;
+  const texte = (m.text || "").trim();
+  if (texte === "/numero") {
+    return dire(env, id, "Si tu veux, partage ton numéro avec la boutique pour le suivi de tes commandes. /stop l'efface.", {
+      keyboard: [[{ text: "Partager mon numéro", request_contact: true }]],
+      resize_keyboard: true,
+      one_time_keyboard: true,
+    });
+  }
+  if (m.contact && m.contact.user_id === m.from.id) {
+    await env.KV.put("tel:" + id, String(m.contact.phone_number));
+    return dire(env, id, "Merci, c'est enregistré.", { remove_keyboard: true });
+  }
+  if (texte === "/stop") await env.KV.delete("tel:" + id);
+  return messageClientAvant(env, m);
+};
